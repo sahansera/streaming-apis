@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState, useCallback, useRef } from "react";
 
 const STREAM_URL = "http://localhost:8000/stream";
 
@@ -31,14 +31,31 @@ export default function IndexPage() {
   const [dataChunks, setDataChunks] = useState<{ timestamp: string; log: string }[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   const fetchStream = useCallback(async () => {
+    abortControllerRef.current?.abort();
+
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
     setIsLoading(true);
     setError(null);
     setDataChunks([]);
 
+    const appendLogs = (logs: string[]) => {
+      const timestamp = new Date().toLocaleTimeString();
+      const entries = logs
+        .filter((log) => log.length > 0)
+        .map((log) => ({ timestamp, log }));
+
+      if (entries.length > 0) {
+        setDataChunks((prev) => [...prev, ...entries]);
+      }
+    };
+
     try {
-      const response = await fetch(STREAM_URL);
+      const response = await fetch(STREAM_URL, { signal: controller.signal });
 
       if (!response.ok) {
         throw new Error(`Failed to fetch stream. Status: ${response.status}`);
@@ -50,45 +67,54 @@ export default function IndexPage() {
 
       const reader = response.body.getReader();
       const decoder = new TextDecoder("utf-8");
-      let isCancelled = false;
+      let bufferedText = "";
 
-      while (!isCancelled) {
-        const { value, done } = await reader.read();
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
 
-        if (done) {
-          break;
+          if (done) {
+            bufferedText += decoder.decode();
+            appendLogs(bufferedText ? [bufferedText] : []);
+            break;
+          }
+
+          bufferedText += decoder.decode(value, { stream: true });
+
+          const lines = bufferedText.split("\n");
+          bufferedText = lines.pop() ?? "";
+          appendLogs(lines.map((line) => line.replace(/\r$/, "")));
         }
-
-        const chunk = decoder.decode(value);
-        setDataChunks((prev) => [
-          ...prev,
-          { timestamp: new Date().toLocaleTimeString(), log: chunk },
-        ]);
+      } finally {
+        reader.releaseLock();
       }
-
-      setIsLoading(false);
-
-      return () => {
-        isCancelled = true;
-        reader.cancel();
-      };
     } catch (error) {
+      if (controller.signal.aborted) return;
+
       console.error("Error fetching stream:", error);
       setError(error instanceof Error ? error.message : String(error));
-      setIsLoading(false);
+    } finally {
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+
+        if (!controller.signal.aborted) {
+          setIsLoading(false);
+        }
+      }
     }
   }, []);
 
   useEffect(() => {
-    const cleanup = fetchStream();
-    return cleanup;
+    void fetchStream();
+
+    return () => abortControllerRef.current?.abort();
   }, [fetchStream]);
 
   return (
     <div>
       <h1>Server Log Viewer</h1>
 
-      {error && <ErrorMessage error={error} onRetry={fetchStream} />}
+      {error && <ErrorMessage error={error} onRetry={() => void fetchStream()} />}
 
       <div>
         <h2>Logs:</h2>
